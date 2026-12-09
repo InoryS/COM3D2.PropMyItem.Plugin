@@ -18,6 +18,12 @@ public class PluginConfig
 
     public List<SMenuInfo> MenuItems { get; set; } = new();
 
+    /// <summary>
+    ///     菜单缓存的版本号。解析/图标逻辑一变就要 +1，否则旧缓存里的空 IconName
+    ///     会被一直继承下去，界面就永久缺图标（而且查不出原因）。
+    /// </summary>
+    public int MenuCacheVersion { get; set; }
+
     public static PluginConfig Instance
     {
         get
@@ -48,6 +54,7 @@ public class PluginConfig
                 TargetBGList.Clear();
                 TargetBGList.AddRange(config.TargetBGList.ToArray());
                 MenuItems = config.MenuItems;
+                MenuCacheVersion = config.MenuCacheVersion;
             }
         }
         catch (Exception)

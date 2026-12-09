@@ -382,8 +382,17 @@ public class PropMyItem : BaseUnityPlugin
     private static int _dbAccepted;
     private static int _dbSkippedNoMpn;
     private static int _dbSkippedNoIcon;
+    private static int _iconFromParent;
     private static string _dbSkippedSamples = string.Empty;
     private static string _dbNoMpnSamples = string.Empty;
+
+    // 「菜单文件名 → 自己声明的图标」「菜单文件名 → 父菜单」，给没有 icon 命令的条目兜底用
+    private Dictionary<string, string> _iconNameByFile;
+    private Dictionary<string, string> _parentMenuByFile;
+
+    // 图标加载失败的统计：只打前 20 条样本，剩下的只计数，不然日志会被刷爆
+    private static int _iconLoadFailCount;
+    private static int _iconLoadFailLogged;
 
     private const float DragThreshold = 3f;
 
@@ -1444,28 +1453,7 @@ public class PropMyItem : BaseUnityPlugin
                 if ((y <= num14 && num15 <= num12) || (num14 <= y && y <= num15) ||
                     (y <= num14 && num14 <= num12))
                 {
-                    if (menuInfo2.Icon == null && !string.IsNullOrEmpty(menuInfo2.IconName) &&
-                        !menuInfo2.IsError)
-                    {
-                        var loaded = false;
-                        if (!menuInfo2.IsOfficialMOD)
-                            try
-                            {
-                                menuInfo2.Icon = ImportCM.CreateTexture(menuInfo2.IconName);
-                                loaded = true;
-                            }
-                            catch (Exception e)
-                            {
-                                Log.LogMessage(e.ToString());
-                            }
-
-                        // 从 .tex 加载失败时退回从 .mod 文件里取内嵌图标
-                        if (!loaded)
-                        {
-                            var modInfo = MenuModParser.parseMod(menuInfo2.FilePath);
-                            if (modInfo != null) menuInfo2.Icon = modInfo.Icon;
-                        }
-                    }
+                    EnsureIcon(menuInfo2);
 
                     var tooltip = menuInfo2.ItemName;
                     if (_folders[_selectedFolder].Name == "全て" ||
@@ -1804,6 +1792,76 @@ public class PropMyItem : BaseUnityPlugin
         visibleMaidList2.AllProcProp();
     }
 
+    /// <summary>
+    ///     懒加载图标。失败只记一次（IconLoadFailed），不要每帧重试 ——
+    ///     以前图标一坏就是每帧一条异常日志，几千个条目足以把帧率拖死。
+    /// </summary>
+    private void EnsureIcon(MenuInfo menuInfo)
+    {
+        if (menuInfo == null || menuInfo.Icon != null || menuInfo.IconLoadFailed) return;
+
+        var hasName = !string.IsNullOrEmpty(menuInfo.IconName);
+
+        // 1) 数据库没给图标名（菜单里没写 icon 命令）→ 自己读一次 .menu
+        if (!hasName)
+        {
+            menuInfo.IconName = MenuModParser.ReadIconName(menuInfo.FilePath);
+            hasName = !string.IsNullOrEmpty(menuInfo.IconName);
+        }
+
+        if (hasName && !menuInfo.IsOfficialMOD) TryLoadIconTexture(menuInfo);
+
+        // 2) 名字来自数据库但 .tex 加载不出来 → 用 .menu 里写的名字再试一次
+        if (menuInfo.Icon == null && hasName && !menuInfo.IsOfficialMOD)
+        {
+            var fromFile = MenuModParser.ReadIconName(menuInfo.FilePath);
+            if (!string.IsNullOrEmpty(fromFile) &&
+                !string.Equals(fromFile, menuInfo.IconName, StringComparison.OrdinalIgnoreCase))
+            {
+                menuInfo.IconName = fromFile;
+                TryLoadIconTexture(menuInfo);
+            }
+        }
+
+        // 3) 还不行就从 .mod 里取内嵌图标（只有 .mod 才可能带内嵌图标）
+        if (menuInfo.Icon == null && (menuInfo.IsMod || menuInfo.IsOfficialMOD))
+        {
+            var modInfo = MenuModParser.parseMod(menuInfo.FilePath);
+            if (modInfo != null) menuInfo.Icon = modInfo.Icon;
+        }
+
+        if (menuInfo.Icon == null)
+        {
+            menuInfo.IconLoadFailed = true;
+            _iconLoadFailCount++;
+            if (_iconLoadFailLogged < 20)
+            {
+                _iconLoadFailLogged++;
+                Log.LogMessage("[PropMyItem] icon load failed: \"" + menuInfo.IconName +
+                               "\" (" + menuInfo.FileName + ")");
+            }
+        }
+    }
+
+    private void TryLoadIconTexture(MenuInfo menuInfo)
+    {
+        try
+        {
+            menuInfo.Icon = ImportCM.CreateTexture(NormalizeIconName(menuInfo.IconName));
+        }
+        catch (Exception e)
+        {
+            if (UserConfig.Instance.IsOutputInfoLog) Log.LogMessage(e.ToString());
+        }
+    }
+
+    /// <summary>menu 文件里写的是不带扩展名的图标名时补上 .tex，避免整片图标都加载失败。</summary>
+    private static string NormalizeIconName(string iconName)
+    {
+        if (string.IsNullOrEmpty(iconName)) return iconName;
+        return Path.HasExtension(iconName) ? iconName : iconName + ".tex";
+    }
+
     private void guiSelectedVariation(ref float posX, float posY, MenuInfo itemMenuInfo,
         float iconWidth,
         float iconHeight, float windowHeight, string selectedFileName)
@@ -1819,28 +1877,7 @@ public class PropMyItem : BaseUnityPlugin
         for (var i = 0; i < count; i++)
         {
             var menuInfo = itemMenuInfo.VariationMenuList[i];
-            if (menuInfo.Icon == null && !string.IsNullOrEmpty(menuInfo.IconName) &&
-                !menuInfo.IsError)
-            {
-                var loaded = false;
-                if (!menuInfo.IsOfficialMOD)
-                    try
-                    {
-                        menuInfo.Icon = ImportCM.CreateTexture(menuInfo.IconName);
-                        loaded = true;
-                    }
-                    catch (Exception e)
-                    {
-                        Log.LogMessage("" + e);
-                    }
-
-                // 从 .tex 加载失败时退回从 .mod 文件里取内嵌图标
-                if (!loaded)
-                {
-                    var modInfo = MenuModParser.parseMod(menuInfo.FilePath);
-                    if (modInfo != null) menuInfo.Icon = modInfo.Icon;
-                }
-            }
+            EnsureIcon(menuInfo);
 
             var tooltip = menuInfo.ItemName;
             if (_folders[_selectedFolder].Name == "全て" ||
@@ -1911,28 +1948,7 @@ public class PropMyItem : BaseUnityPlugin
             for (var i = 0; i < _selectedVariationItem.ColorSetMenuList.Count; i++)
             {
                 var menuInfo = _selectedVariationItem.ColorSetMenuList[i];
-                if (menuInfo.Icon == null && !string.IsNullOrEmpty(menuInfo.IconName) &&
-                    !menuInfo.IsError)
-                {
-                    var loaded = false;
-                    if (!menuInfo.IsOfficialMOD)
-                        try
-                        {
-                            menuInfo.Icon = ImportCM.CreateTexture(menuInfo.IconName);
-                            loaded = true;
-                        }
-                        catch (Exception e)
-                        {
-                            Log.LogMessage("" + e);
-                        }
-
-                    // 从 .tex 加载失败时退回从 .mod 文件里取内嵌图标
-                    if (!loaded)
-                    {
-                        var modInfo = MenuModParser.parseMod(menuInfo.FilePath);
-                        if (modInfo != null) menuInfo.Icon = modInfo.Icon;
-                    }
-                }
+                EnsureIcon(menuInfo);
 
                 if (!string.IsNullOrEmpty(value) &&
                     menuInfo.FileName.IndexOf(value, StringComparison.OrdinalIgnoreCase) == 0)
@@ -2174,8 +2190,22 @@ public class PropMyItem : BaseUnityPlugin
             _dbAccepted = 0;
             _dbSkippedNoMpn = 0;
             _dbSkippedNoIcon = 0;
+            _iconFromParent = 0;
+            _iconLoadFailCount = 0;
+            _iconLoadFailLogged = 0;
             _dbSkippedSamples = string.Empty;
             _dbNoMpnSamples = string.Empty;
+
+            // 解析/图标逻辑一变就 +1：旧缓存里的空 IconName 会被一直继承下去，
+            // 光靠「再読み込み」也补不回来，必须让缓存整体作废重算一次。
+            const int menuCacheVersion = 2;
+            if (!isInit && PluginConfig.Instance.MenuCacheVersion != menuCacheVersion)
+            {
+                Log.LogMessage("[PropMyItem] menu cache v" +
+                               PluginConfig.Instance.MenuCacheVersion +
+                               " is outdated, rebuilding (current v" + menuCacheVersion + ")");
+                isInit = true;
+            }
 
             if (!isInit)
             {
@@ -2220,6 +2250,7 @@ public class PropMyItem : BaseUnityPlugin
             setColorSet();
             LogMenuDistribution();
             PluginConfig.Instance.MenuItems = menuItems;
+            PluginConfig.Instance.MenuCacheVersion = menuCacheVersion;
             PluginConfig.Instance.Save();
             if (dictionary.Count == 0) Log.LogMessage("[PropMyItem] 完了");
 
@@ -2305,6 +2336,10 @@ public class PropMyItem : BaseUnityPlugin
 
         Log.LogMessage("[PropMyItem] PropMyItem.GetMainMenuFiles1 " + saveItems.Count);
         Log.LogMessage("[PropMyItem] MenuDataBase entries = " + menuDataBase.GetDataSize());
+
+        // 先把「文件名 → 图标 / 父菜单」整表收下来，后面没有 icon 命令的条目要从父菜单借图标
+        BuildMenuIconIndex();
+
         // foreach (string text2 in menuFiles)
         for (var j = 0; j < menuDataBase.GetDataSize(); j++)
         {
@@ -2369,7 +2404,8 @@ public class PropMyItem : BaseUnityPlugin
         }
 
         // 图标只影响缩略图，缺了就缺了，不要因此丢掉整条（否则缓存会把「空图标」继承下去）
-        var iconName = menuDataBase.GetIconS();
+        var ownIconName = menuDataBase.GetIconS();
+        var iconName = ResolveIconName(fileName, ownIconName);
         if (string.IsNullOrEmpty(iconName))
         {
             _dbSkippedNoIcon++;
@@ -2391,6 +2427,104 @@ public class PropMyItem : BaseUnityPlugin
             ColorSetMPN = ToMpn(menuDataBase.GetColorSetMpn()),
             ColorSetMenuName = menuDataBase.GetMenuNameInColorSet()
         };
+    }
+
+    /// <summary>
+    ///     扫一遍 MenuDataBase，建「文件名 → 图标名」和「文件名 → 父菜单」两张表。
+    ///     没有 icon 命令的条目（COM3D2.5 的叠穿派生菜单最典型）要靠它们从父菜单借图标。
+    /// </summary>
+    private void BuildMenuIconIndex()
+    {
+        _iconNameByFile = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        _parentMenuByFile = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        _iconFromParent = 0;
+
+        var menuDataBase = GameMain.Instance.MenuDataBase;
+        for (var i = 0; i < menuDataBase.GetDataSize(); i++)
+        {
+            menuDataBase.SetIndex(i);
+            var name = menuDataBase.GetMenuFileName();
+            if (string.IsNullOrEmpty(name)) continue;
+
+            var icon = menuDataBase.GetIconS();
+            _iconNameByFile[name] = string.IsNullOrEmpty(icon) ? string.Empty : icon;
+
+            var parent = menuDataBase.GetParentMenuFileName();
+            if (!string.IsNullOrEmpty(parent) && !_parentMenuByFile.ContainsKey(name))
+                _parentMenuByFile.Add(name, parent);
+        }
+    }
+
+    /// <summary>
+    ///     自己的 icon 命令没写时依次尝试：数据库里记的父菜单 → 去掉变体后缀后的基础菜单。
+    ///     dress837_ama_mizugi_zurashi_i_.menu 这种文件本身就没有 icon 命令，
+    ///     游戏里显示的其实是父菜单的图标，这里照做。
+    /// </summary>
+    private string ResolveIconName(string fileName, string ownIconName)
+    {
+        if (!string.IsNullOrEmpty(ownIconName)) return ownIconName;
+        if (_iconNameByFile == null) return string.Empty;
+
+        var current = fileName;
+        for (var depth = 0; depth < 4 && !string.IsNullOrEmpty(current); depth++)
+        {
+            string parent;
+            if (!_parentMenuByFile.TryGetValue(current, out parent)) break;
+
+            string icon;
+            if (_iconNameByFile.TryGetValue(parent, out icon) && !string.IsNullOrEmpty(icon))
+            {
+                _iconFromParent++;
+                return icon;
+            }
+
+            current = parent;
+        }
+
+        foreach (var candidate in GetBaseMenuNameCandidates(fileName))
+        {
+            string icon;
+            if (_iconNameByFile.TryGetValue(candidate, out icon) && !string.IsNullOrEmpty(icon))
+            {
+                _iconFromParent++;
+                return icon;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>
+    ///     由派生菜单名推出可能的父菜单名：
+    ///     dress_x_zurashi_i_.menu → dress_x_i_.menu → dress_x.menu
+    /// </summary>
+    private static IEnumerable<string> GetBaseMenuNameCandidates(string fileName)
+    {
+        var name = Path.GetFileName(fileName);
+        if (string.IsNullOrEmpty(name)) yield break;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var current = name;
+        for (var i = 0; i < 4; i++)
+        {
+            // 先剥变体后缀（_z1 / _zurashi / _mekure / _porori / _back）
+            var stripped = Regex.Replace(current,
+                "_(z\\d{1,4}|zurashi\\d{0,4}|mekure\\d{0,4}|porori\\d{0,4}|back\\d{0,4})(?=\\.menu$)",
+                string.Empty, RegexOptions.IgnoreCase);
+
+            // 再剥叠穿槽位标记（_i_ / _o_ / _b_ …）
+            if (stripped == current)
+                stripped = Regex.Replace(current, "_[a-z]_(?=\\.menu$)", string.Empty,
+                    RegexOptions.IgnoreCase);
+            if (stripped == current)
+                stripped = Regex.Replace(current, "_[a-z](?=\\.menu$)", string.Empty,
+                    RegexOptions.IgnoreCase);
+
+            if (stripped == current) yield break;
+
+            current = stripped;
+            if (seen.Add(current)) yield return current;
+        }
     }
 
     /// <summary>把原生层给的整数转成 MPN，越界或未定义时退回 null_mpn。</summary>
@@ -2425,6 +2559,7 @@ public class PropMyItem : BaseUnityPlugin
         Log.LogMessage("[PropMyItem] db accepted=" + _dbAccepted +
                        " noMpn=" + _dbSkippedNoMpn +
                        " noIcon(kept)=" + _dbSkippedNoIcon +
+                       " iconFromParent=" + _iconFromParent +
                        " sample:" + _dbSkippedSamples);
         Log.LogMessage("[PropMyItem] db noMpn samples:" + _dbNoMpnSamples);
     }

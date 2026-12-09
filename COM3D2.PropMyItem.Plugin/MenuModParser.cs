@@ -99,6 +99,67 @@ public class MenuModParser
         return menuInfo;
     }
 
+    /// <summary>
+    ///     只把 .menu 里的 icon / icons 命令读出来，其余一概不管。
+    ///     用来给 MenuDataBase.GetIconS() 拿不到图标名的条目兜底：GetIconS 只反映数据库里
+    ///     记的那一个图标，没写 icon 命令的菜单（2.5 的叠穿派生菜单最典型）它就是空的。
+    ///     大图标（icon）优先，小图标（icons）很多菜单压根没写。
+    /// </summary>
+    public static string ReadIconName(string fileName)
+    {
+        try
+        {
+            byte[] bytes;
+            try
+            {
+                bytes = LoadMenuInternal(Path.GetFileName(fileName));
+            }
+            catch (Exception)
+            {
+                // mod 菜单可能没进 GameUty 的文件表，直接按路径读盘
+                bytes = File.ReadAllBytes(fileName);
+            }
+
+            using (var memoryStream = new MemoryStream(bytes, false))
+            using (var binaryReader = new BinaryReader(memoryStream, Encoding.UTF8))
+            {
+                if (binaryReader.ReadString() != "CM3D2_MENU") return string.Empty;
+
+                // 头部：版本、资源路径、名称、分类、说明、长度
+                binaryReader.ReadInt32();
+                binaryReader.ReadString();
+                binaryReader.ReadString();
+                binaryReader.ReadString();
+                binaryReader.ReadString();
+                binaryReader.ReadInt32();
+
+                var icon = string.Empty;
+                var smallIcon = string.Empty;
+
+                while (true)
+                {
+                    var count = binaryReader.ReadByte();
+                    if (count == 0) break;
+
+                    var command = binaryReader.ReadString();
+                    var args = new string[count - 1];
+                    for (var i = 0; i < args.Length; i++) args[i] = binaryReader.ReadString();
+
+                    if (args.Length == 0) continue;
+
+                    if (command == "icon") icon = args[0];
+                    else if (command == "icons") smallIcon = args[0];
+                }
+
+                return !string.IsNullOrEmpty(icon) ? icon : smallIcon;
+            }
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+    }
+
     public static MenuInfo ParseMenu(string filePath)
     {
         var menuInfo = new MenuInfo();

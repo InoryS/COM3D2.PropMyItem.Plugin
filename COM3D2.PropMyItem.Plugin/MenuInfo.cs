@@ -29,6 +29,9 @@ public class MenuInfo
 
     public bool IsHave = true;
 
+    /// <summary>图标试过加载但失败（文件不存在 / 解不出来）。置位后不再每帧重试、也不再每帧刷异常日志。</summary>
+    public bool IconLoadFailed;
+
     public bool IsMod;
 
     public bool IsOfficialMOD;
