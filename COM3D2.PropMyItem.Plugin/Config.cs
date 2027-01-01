@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Xml.Serialization;
 
 namespace COM3D2.PropMyItem.Plugin;
@@ -12,7 +14,14 @@ namespace COM3D2.PropMyItem.Plugin;
 [XmlRoot("Config")]
 public class PluginConfig
 {
-    private static PluginConfig _config;
+    // AutoShoesHide and the loader can request the first read on different threads.
+    private static class Singleton
+    {
+        internal static readonly PluginConfig Value = ReadConfig();
+    }
+
+    internal static int ReadThread;
+    internal static string ReadTime = "none";
 
     public List<string> TargetBGList { get; set; } = new();
 
@@ -24,23 +33,17 @@ public class PluginConfig
     /// </summary>
     public int MenuCacheVersion { get; set; }
 
-    public static PluginConfig Instance
-    {
-        get
-        {
-            if (_config == null)
-            {
-                var text = ConfigPath.Resolve("PropMyItem.xml");
-                _config = new PluginConfig();
-                _config.SetDefault();
-                if (File.Exists(text))
-                    _config.Load(text);
-                else
-                    _config.Save();
-            }
+    public static PluginConfig Instance => Singleton.Value;
 
-            return _config;
-        }
+    private static PluginConfig ReadConfig()
+    {
+        ReadThread = Thread.CurrentThread.ManagedThreadId;
+        var path = ConfigPath.Resolve("PropMyItem.xml");
+        var config = new PluginConfig();
+        config.SetDefault();
+        if (File.Exists(path)) config.Load(path);
+        else config.Save();
+        return config;
     }
 
     public void Load(string filePath)
@@ -50,7 +53,9 @@ public class PluginConfig
             var xmlSerializer = new XmlSerializer(typeof(PluginConfig));
             using (var streamReader = new StreamReader(filePath, new UTF8Encoding(false)))
             {
+                var start = Stopwatch.GetTimestamp();
                 var config = (PluginConfig)xmlSerializer.Deserialize(streamReader);
+                if (ReadTime == "none") ReadTime = MenuLoadStats.Ms(Stopwatch.GetTimestamp() - start);
                 TargetBGList.Clear();
                 TargetBGList.AddRange(config.TargetBGList.ToArray());
                 MenuItems = config.MenuItems;
@@ -106,9 +111,8 @@ public class PluginConfig
         try
         {
             var xmlSerializer = new XmlSerializer(typeof(PluginConfig));
-            var streamWriter = new StreamWriter(filePath, false, new UTF8Encoding(false));
+            using var streamWriter = new StreamWriter(filePath, false, new UTF8Encoding(false));
             xmlSerializer.Serialize(streamWriter, this);
-            streamWriter.Close();
         }
         catch (Exception value)
         {

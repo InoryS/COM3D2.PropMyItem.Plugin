@@ -2,6 +2,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using BepInEx;
@@ -20,11 +21,8 @@ public class PropMyItem : BaseUnityPlugin
 {
     public static ManualLogSource Log;
 
-    private static bool _isForcedInit;
-
-    //private bool _isStartUpLoadead;
-
-    private static bool _isLoading;
+    private bool _isLoading;
+    private bool _loadFailed;
 
     private readonly AutoShoesHide _autoShoesHide = new();
 
@@ -37,11 +35,7 @@ public class PropMyItem : BaseUnityPlugin
 
     //private Dictionary<MPN, string> presetRestoreDic_ = new Dictionary<MPN, string>();
 
-    private readonly List<string> _menuList = new();
-
     private readonly Dictionary<MPN, string> _menuMPNCategoryDic = new();
-
-    private readonly List<string> _myPatternList = new();
 
     private Vector2 _categoryScrollPosition;
 
@@ -97,7 +91,14 @@ public class PropMyItem : BaseUnityPlugin
 
     private Rect _windowRect = new(0f, 0f, 800f, 600f);
     private bool isAllMaid;
-    private Task task;
+    private Task _menuTask;
+    private MenuBuild _build;
+    private long _startTime;
+    private MenuLoadStats Stats => _build.Stats;
+    private bool _firstOpen;
+    private bool _firstEquipped;
+    private Maid _pendingMaid;
+    private MenuInfo _pendingItem;
 
     public PropMyItem()
     {
@@ -351,6 +352,7 @@ public class PropMyItem : BaseUnityPlugin
 
     public void Start()
     {
+        _startTime = Stopwatch.GetTimestamp();
         Log.LogMessage("[PropMyItem] Start");
         GameMain.Instance.StartCoroutine(CheckMenuDatabase());
         SceneManager.sceneLoaded += OnSceneLoaded;
@@ -369,6 +371,18 @@ public class PropMyItem : BaseUnityPlugin
     {
         try
         {
+            if (_isLoading) AdvanceMenuLoad();
+            if (_pendingMaid != null && !_pendingMaid.IsAllProcPropBusy)
+            {
+                if (string.Equals(_pendingMaid.GetProp(_pendingItem.MPN)?.strFileName,
+                        _pendingItem.FileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    _firstEquipped = true;
+                    LogMilestone("equipped " + _pendingItem.FileName);
+                }
+                _pendingMaid = null;
+                _pendingItem = null;
+            }
             _autoShoesHide.Update();
             ShowCounterHandler();
         }
@@ -377,18 +391,6 @@ public class PropMyItem : BaseUnityPlugin
             Log.LogError(e);
         }
     }
-
-    // MenuDataBase 条目的统计，排查「某个类别全空」时看日志就知道卡在哪一步
-    private static int _dbAccepted;
-    private static int _dbSkippedNoMpn;
-    private static int _dbSkippedNoIcon;
-    private static int _iconFromParent;
-    private static string _dbSkippedSamples = string.Empty;
-    private static string _dbNoMpnSamples = string.Empty;
-
-    // 「菜单文件名 → 自己声明的图标」「菜单文件名 → 父菜单」，给没有 icon 命令的条目兜底用
-    private Dictionary<string, string> _iconNameByFile;
-    private Dictionary<string, string> _parentMenuByFile;
 
     // 图标加载失败的统计：只打前 20 条样本，剩下的只计数，不然日志会被刷爆
     private static int _iconLoadFailCount;
@@ -536,18 +538,29 @@ public class PropMyItem : BaseUnityPlugin
 
     private IEnumerator CheckMenuDatabase()
     {
-        if (_menuFilesReady) yield break;
         while (!GameMain.Instance.MenuDataBase.JobFinished()) yield return null;
-        _menuFilesReady = true;
-        _isLoading = true;
-        task = Task.Factory.StartNew(() => LoadMenuFiles());
-        Log.LogMessage("[PropMyItem] Menu files are ready");
+        if (!_menuFilesReady && !_isLoading) LoadMenuFiles();
     }
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode sceneMode)
     {
         EndWindowDrag();
         _sceneLevel = scene.buildIndex;
+        _pendingMaid = null;
+        _pendingItem = null;
+        if (scene.name == "SceneTitle") LogMilestone("SceneTitle");
+    }
+
+    private void LogMilestone(string name)
+    {
+        Log.LogMessage($"[PropMyItem] {name} sinceStartMs={MenuLoadStats.Ms(Stopwatch.GetTimestamp() - _startTime)}");
+    }
+
+    private void TrackSelection(Maid maid, MenuInfo item)
+    {
+        if (_firstEquipped) return;
+        _pendingMaid = maid;
+        _pendingItem = item;
     }
 
 
@@ -585,9 +598,15 @@ public class PropMyItem : BaseUnityPlugin
         {
             _isVisible = !_isVisible;
             _isMinimum = !_isVisible;
+            if (_isVisible && !_firstOpen)
+            {
+                _firstOpen = true;
+                LogMilestone("opened");
+            }
         }
         else
         {
+            if (_loadFailed && !_isLoading) LoadMenuFiles();
             Log.LogMessage("[PropMyItem] Menu files are not ready yet");
         }
     }
@@ -695,18 +714,7 @@ public class PropMyItem : BaseUnityPlugin
                 GuiStyles.ButtonStyle))
         {
             _isShowSetting = false;
-            //this._isPluginKeyChange = false;
-            _isForcedInit = true;
-            if (_isLoading)
-            {
-                Log.LogMessage("[PropMyItem] _isLoading...");
-                //return;
-            }
-            else
-            {
-                _isLoading = true;
-                task = Task.Factory.StartNew(() => LoadMenuFiles(_isForcedInit));
-            }
+            LoadMenuFiles(true);
         }
 
         num += GuiStyles.ControlHeight + GuiStyles.Margin + GuiStyles.Margin;
@@ -1665,6 +1673,7 @@ public class PropMyItem : BaseUnityPlugin
                                         maid1.AllProcProp();
                                 else
                                     visibleMaidList3[_selectedMaid].AllProcProp();
+                                TrackSelection(visibleMaidList3[_selectedMaid], menuInfo2);
                             }
                         }
 
@@ -1790,6 +1799,7 @@ public class PropMyItem : BaseUnityPlugin
         }
 
         visibleMaidList2.AllProcProp();
+        TrackSelection(visibleMaidList2, menuInfo2);
     }
 
     /// <summary>
@@ -2171,212 +2181,231 @@ public class PropMyItem : BaseUnityPlugin
         }
     }
 
+    private const int MenuCacheVersion = 2;
+
+    private sealed class MenuBuild
+    {
+        internal readonly MenuLoadStats Stats = new();
+        internal readonly Dictionary<MPN, List<MenuInfo>> Buckets = new();
+        internal readonly List<SMenuInfo> Items = new();
+        internal readonly List<MenuInfo> Variations = new();
+        internal readonly Dictionary<string, string> Icons = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, string> Parents = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<string> Favorites = new();
+        internal readonly HashSet<string> ColorLocks = new();
+        internal HashSet<string> ShopItems;
+        internal string[] DatabaseNames;
+        internal MenuInfo[] DatabaseItems;
+        internal int NextRow;
+        internal string[] ModNames;
+    }
+
     public void LoadMenuFiles(bool isInit = false)
     {
-        Log.LogMessage("[PropMyItem] LoadMenuFiles...st");
+        if (_isLoading) return;
+        _isLoading = true;
+        _build = new MenuBuild();
+        Stats.Forced = isInit;
+        if (!_menuFilesReady && !_loadFailed) Stats.DatabaseWait = Stopwatch.GetTimestamp() - _startTime;
+        _loadFailed = false;
+    }
+
+    // SetIndex changes a shared cursor, including with ShortMenuVanillaDatabase installed.
+    // Read a complete row on the main thread before yielding to another frame.
+    private void AdvanceMenuLoad()
+    {
         try
         {
-            var
-                menuItems =
-                    new List<SMenuInfo>(); //COM3D2.PropMyItem.PluginConfig.Instance.MenuItems;//new List<SMenuInfo>();
-            var dictionary = new Dictionary<string, MenuInfo>();
+            if (_menuTask == null)
+            {
+                if (!ReadDatabaseBatch()) return;
+                _build.ShopItems = new HashSet<string>(GameMain.Instance.CharacterMgr.status.havePartsItems.GetKeyArray());
+                _build.ModNames = GameUty.ModOnlysMenuFiles;
+                foreach (var name in UserConfig.Instance.FavList) _build.Favorites.Add(name.ToLower());
+                foreach (var name in UserConfig.Instance.ColorLockList) _build.ColorLocks.Add(name.ToLower());
+                Stats.Queued = Stopwatch.GetTimestamp();
+                _menuTask = Task.Factory.StartNew(BuildMenuIndex);
+                return;
+            }
 
-            // 每次都重建 MPN 桶：以前只在 isInit 时重建，一旦中途抛异常就会留下一个空字典，
-            // 之后所有道具都无处可放（界面全空）。用索引器赋值，枚举里万一有别名值也不会抛。
-            _mpnMenuListDictionary = new Dictionary<MPN, List<MenuInfo>>();
-            foreach (var obj in Enum.GetValues(typeof(MPN)))
-                _mpnMenuListDictionary[(MPN)obj] = new List<MenuInfo>();
+            if (!_menuTask.IsCompleted) return;
+            if (_menuTask.IsFaulted) throw _menuTask.Exception;
+            if (_menuTask.IsCanceled) throw new OperationCanceledException();
 
-            _dbAccepted = 0;
-            _dbSkippedNoMpn = 0;
-            _dbSkippedNoIcon = 0;
-            _iconFromParent = 0;
+            _mpnMenuListDictionary = _build.Buckets;
             _iconLoadFailCount = 0;
             _iconLoadFailLogged = 0;
-            _dbSkippedSamples = string.Empty;
-            _dbNoMpnSamples = string.Empty;
-
-            // 解析/图标逻辑一变就 +1：旧缓存里的空 IconName 会被一直继承下去，
-            // 光靠「再読み込み」也补不回来，必须让缓存整体作废重算一次。
-            const int menuCacheVersion = 2;
-            if (!isInit && PluginConfig.Instance.MenuCacheVersion != menuCacheVersion)
-            {
-                Log.LogMessage("[PropMyItem] menu cache v" +
-                               PluginConfig.Instance.MenuCacheVersion +
-                               " is outdated, rebuilding (current v" + menuCacheVersion + ")");
-                isInit = true;
-            }
-
-            if (!isInit)
-            {
-                using (var enumerator =
-                       PluginConfig.Instance.MenuItems.GetEnumerator())
-                {
-                    while (enumerator.MoveNext())
-                    {
-                        var smenuInfo = enumerator.Current;
-                        if (!dictionary.ContainsKey(smenuInfo.FileName))
-                            dictionary.Add(smenuInfo.FileName, new MenuInfo(smenuInfo));
-                    }
-                }
-            }
-
-            Log.LogMessage("[PropMyItem] buckets = " + _mpnMenuListDictionary.Count +
-                           " isInit=" + isInit + " cache=" + dictionary.Count);
-
-            //IL_CA:
-            if (dictionary.Count == 0) Log.LogMessage("[PropMyItem] 準備中...");
-
-            var dictionary2 = new Dictionary<string, string>();
-            foreach (var text in UserConfig.Instance.FavList)
-                if (!dictionary2.ContainsKey(text))
-                    dictionary2.Add(text.ToLower(), text);
-
-            var dictionary3 = new Dictionary<string, string>();
-            foreach (var text2 in UserConfig.Instance.ColorLockList)
-                if (!dictionary3.ContainsKey(text2))
-                    dictionary3.Add(text2.ToLower(), text2);
-
-            var list = new List<MenuInfo>();
-            Log.LogMessage("[PropMyItem] 完了1 " + menuItems.Count);
-            GetMainMenuFiles(ref list, dictionary, dictionary2, dictionary3, ref menuItems);
-            Log.LogMessage("[PropMyItem] 完了2 " + menuItems.Count);
-            // 先打一次分布：mod 扫描如果卡住/中断，至少这里的数据已经出来了
-            LogMenuDistribution();
-            GetModFiles(ref list, dictionary, dictionary2, dictionary3, ref menuItems); // 여기서 에러남
-            Log.LogMessage("[PropMyItem] 完了3 " + menuItems.Count);
-            SetVariationMenu(dictionary2, dictionary3, ref list);
-            sort(false, true);
-            setColorSet();
-            LogMenuDistribution();
-            PluginConfig.Instance.MenuItems = menuItems;
-            PluginConfig.Instance.MenuCacheVersion = menuCacheVersion;
-            PluginConfig.Instance.Save();
-            if (dictionary.Count == 0) Log.LogMessage("[PropMyItem] 完了");
-
             _selectedFolder = 0;
-            _selectedMPN = Mpn.null_mpn;
-            _selectedCategory = -1;
+            _selectedCategory = 0;
+            _selectedMPN = _categoryMPNDic.TryGetValue(_folders[0].Categories[0], out var mpn) ? mpn : Mpn.null_mpn;
             _selectedItem = null;
             _selectedVariationItem = null;
             _selectedPresetList.Clear();
-            _selectedItem = null;
-            _selectedVariationItem = null;
             _scrollPosition.y = 0f;
-            var selectedMPN = Mpn.head;
-            if (_categoryMPNDic.TryGetValue(_folders[_selectedFolder].Categories[0],
-                    out selectedMPN))
-                _selectedMPN = selectedMPN;
-
-            _selectedCategory = 0;
+            _menuFilesReady = true;
         }
-        catch (Exception value)
+        catch (Exception error)
         {
-            Log.LogFatal(value);
+            _loadFailed = true;
+            Log.LogError(error);
         }
 
+        var stats = Stats;
+        _build = null;
+        _menuTask = null;
         _isLoading = false;
-        _isForcedInit = false;
-        Log.LogMessage("[PropMyItem] LoadMenuFiles...ed " +
-                       PluginConfig.Instance.MenuItems.Count);
-        Log.LogMessage("[PropMyItem] LoadMenuFiles...ed " + _mpnMenuListDictionary.Count);
+        Log.LogMessage(stats.Summary(!_loadFailed, _startTime, Stopwatch.GetTimestamp()));
     }
 
-    private void sort(bool isFilePath, bool isColorNumber)
+    private bool ReadDatabaseBatch()
+    {
+        var db = GameMain.Instance.MenuDataBase;
+        if (_build.DatabaseNames == null)
+        {
+            if (!db.JobFinished()) return false;
+            var count = db.GetDataSize();
+            _build.DatabaseNames = new string[count];
+            _build.DatabaseItems = new MenuInfo[count];
+        }
+
+        var start = Stopwatch.GetTimestamp();
+        while (_build.NextRow < _build.DatabaseNames.Length)
+        {
+            var index = _build.NextRow++;
+            db.SetIndex(index);
+            var name = db.GetMenuFileName();
+            _build.DatabaseNames[index] = name;
+            var icon = db.GetIconS();
+            if (!string.IsNullOrEmpty(name))
+            {
+                _build.Icons[name] = icon ?? string.Empty;
+                var parent = db.GetParentMenuFileName();
+                if (!string.IsNullOrEmpty(parent) && !_build.Parents.ContainsKey(name))
+                    _build.Parents.Add(name, parent);
+            }
+            _build.DatabaseItems[index] = CreateMenuInfoFromDataBase(db, name, icon);
+            if ((_build.NextRow & 63) == 0 && Stopwatch.GetTimestamp() - start >= Stopwatch.Frequency / 250)
+                break;
+        }
+        Stats.DatabaseRead += Stopwatch.GetTimestamp() - start;
+        return _build.NextRow == _build.DatabaseNames.Length;
+    }
+
+    private void BuildMenuIndex()
+    {
+        Stats.Begin();
+        try
+        {
+            foreach (MPN mpn in Enum.GetValues(typeof(MPN))) _build.Buckets[mpn] = new List<MenuInfo>();
+            var config = PluginConfig.Instance;
+            Stats.Mark("config");
+            var cache = new Dictionary<string, MenuInfo>();
+            if (!Stats.Forced && config.MenuCacheVersion == MenuCacheVersion)
+                foreach (var item in config.MenuItems)
+                    if (!cache.ContainsKey(item.FileName)) cache.Add(item.FileName, new MenuInfo(item));
+            Stats.CacheEntries = cache.Count;
+            Stats.Mark("cacheMap");
+
+            var paths = ScanMenuPaths(out var modPaths);
+            GetMainMenuFiles(cache, paths);
+            GetModFiles(cache, modPaths);
+            Stats.Mark("modProcess");
+            SetVariationMenu();
+            Stats.Mark("variation");
+            SortMenus();
+            Stats.Mark("sort");
+            SetColorSet();
+            Stats.Mark("color");
+            config.MenuItems = _build.Items;
+            config.MenuCacheVersion = MenuCacheVersion;
+            config.Save();
+            Stats.Mark("save");
+        }
+        finally
+        {
+            Stats.Finished = Stopwatch.GetTimestamp();
+        }
+    }
+
+    private void SortMenus()
     {
         Comparison<MenuInfo> comparator = (a, b) =>
         {
-            if (isFilePath)
-            {
-                if (a.IsMod && !b.IsMod) return 1;
-
-                if (!a.IsMod && b.IsMod) return -1;
-
-                if (a.IsMod && b.IsMod) return string.Compare(a.FilePath, b.FilePath);
-            }
-
             if ((int)a.Priority != (int)b.Priority) return (int)a.Priority - (int)b.Priority;
 
             return string.Compare(a.ItemName, b.ItemName);
         };
-        foreach (var key in _mpnMenuListDictionary.Keys)
+        foreach (var bucket in _build.Buckets.Values)
         {
-            _mpnMenuListDictionary[key].Sort(comparator);
-            if (isColorNumber)
-                foreach (var menuInfo in _mpnMenuListDictionary[key])
-                    if (menuInfo.VariationMenuList.Count > 1)
-                        menuInfo.VariationMenuList.Sort(delegate(MenuInfo a, MenuInfo b)
-                        {
-                            if (a.ColorNumber != b.ColorNumber)
-                                return a.ColorNumber - b.ColorNumber;
-
-                            return string.Compare(a.FileName, b.FileName);
-                        });
+            bucket.Sort(comparator);
+            foreach (var item in bucket)
+                if (item.VariationMenuList.Count > 1)
+                    item.VariationMenuList.Sort((a, b) => a.ColorNumber != b.ColorNumber
+                        ? a.ColorNumber - b.ColorNumber
+                        : string.Compare(a.FileName, b.FileName));
         }
     }
 
-    private void GetMainMenuFiles(ref List<MenuInfo> variationMenuList,
-        Dictionary<string, MenuInfo> loadItems,
-        Dictionary<string, string> favDic, Dictionary<string, string> colorLockDic,
-        ref List<SMenuInfo> saveItems)
+    private Dictionary<string, string> ScanMenuPaths(out List<string> modPaths)
     {
-        _menuList.Clear();
-        var files = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.menu",
-            SearchOption.AllDirectories);
-        var dictionary = new Dictionary<string, string>();
-        foreach (var text in files)
+        Stats.Root = Directory.GetCurrentDirectory();
+        var modRoot = Path.Combine(Stats.Root, "Mod") + Path.DirectorySeparatorChar;
+        var menuPaths = new Dictionary<string, string>();
+        var modNames = new HashSet<string>(StringComparer.Ordinal);
+        modPaths = new List<string>();
+        var menus = Stats.ModMenus;
+        var mods = Stats.ModFiles;
+        var files = Directory.GetFiles(Stats.Root, "*", SearchOption.AllDirectories);
+        Stats.Mark("scan");
+        foreach (var path in files)
         {
-            var key = Path.GetFileName(text).ToLower();
-            if (!dictionary.ContainsKey(key)) dictionary.Add(key, text);
-        }
-
-        var list = new List<string>(); //saveItems.Select(x=>x.FileName); //new List<string>();
-
-        var menuDataBase = GameMain.Instance.MenuDataBase;
-
-        Log.LogMessage("[PropMyItem] PropMyItem.GetMainMenuFiles1 " + saveItems.Count);
-        Log.LogMessage("[PropMyItem] MenuDataBase entries = " + menuDataBase.GetDataSize());
-
-        // 先把「文件名 → 图标 / 父菜单」整表收下来，后面没有 icon 命令的条目要从父菜单借图标
-        BuildMenuIconIndex();
-
-        // foreach (string text2 in menuFiles)
-        for (var j = 0; j < menuDataBase.GetDataSize(); j++)
-        {
-            // 用游戏解析好的数据，不再自己读 .menu 文件（COM3D2.5 上格式有差异，手写解析器会整体失败）
-            menuDataBase.SetIndex(j);
-            var menuFileName = menuDataBase.GetMenuFileName();
-            var menuInfo = CreateMenuInfoFromDataBase(menuFileName);
-            ParseMainMenuFile(menuFileName, list, ref variationMenuList, loadItems, dictionary,
-                favDic,
-                colorLockDic, ref saveItems, menuInfo);
-        }
-
-        Log.LogMessage("[PropMyItem] PropMyItem.GetMainMenuFiles2 " + saveItems.Count);
-        if (saveItems.Count > 0)
-            Log.LogMessage("[PropMyItem] PropMyItem.GetMainMenuFiles2 " +
-                           saveItems[saveItems.Count - 1].FileName);
-
-        var modMenuFiles = GameUty.ModOnlysMenuFiles;
-        Log.LogMessage("[PropMyItem] mod menus = " + (modMenuFiles == null ? -1 : modMenuFiles.Length));
-        var modIndex = 0;
-        if (modMenuFiles != null)
-            foreach (var menuFile in modMenuFiles)
+            if (path.EndsWith(".menu", StringComparison.OrdinalIgnoreCase))
             {
-                ParseMainMenuFile(menuFile, list, ref variationMenuList, loadItems, dictionary, favDic,
-                    colorLockDic,
-                    ref saveItems);
-
-                modIndex++;
-                if (modIndex % 5000 == 0)
-                    Log.LogMessage("[PropMyItem] mod progress " + modIndex + " / " +
-                                   modMenuFiles.Length);
+                menus.Paths++;
+                if (!path.StartsWith(modRoot, StringComparison.OrdinalIgnoreCase)) menus.OutsideMod++;
+                // Keep the original lower-case path key and exact lookup of the supplied name.
+                var key = Path.GetFileName(path).ToLower();
+                if (!menuPaths.ContainsKey(key)) menuPaths.Add(key, path);
             }
+            else if (path.EndsWith(".mod", StringComparison.OrdinalIgnoreCase))
+            {
+                mods.Paths++;
+                if (!path.StartsWith(modRoot, StringComparison.OrdinalIgnoreCase)) mods.OutsideMod++;
+                if (modNames.Add(Path.GetFileName(path))) modPaths.Add(path);
+            }
+        }
+        menus.UniquePaths = menuPaths.Count;
+        mods.Raw = mods.Paths;
+        mods.UniquePaths = modPaths.Count;
+        mods.Duplicates = mods.Raw - mods.UniquePaths;
+        Stats.Mark("paths");
+        return menuPaths;
+    }
 
-        Log.LogMessage("[PropMyItem] PropMyItem.GetMainMenuFiles3 " + saveItems.Count);
-        if (saveItems.Count > 0)
-            Log.LogMessage("[PropMyItem] PropMyItem.GetMainMenuFiles3 " +
-                           saveItems[saveItems.Count - 1].FileName);
+    private void GetMainMenuFiles(Dictionary<string, MenuInfo> cache, Dictionary<string, string> paths)
+    {
+        // Only accepted names suppress later entries, including across the DB/Mod boundary.
+        var acceptedNames = new HashSet<string>(StringComparer.Ordinal);
+
+        // The icon map must include later parents before resolving any derived item.
+        for (var i = 0; i < _build.DatabaseItems.Length; i++)
+        {
+            var item = _build.DatabaseItems[i];
+            if (item == null) continue;
+            item.IconName = ResolveIconName(_build.DatabaseNames[i], item.IconName);
+            if (string.IsNullOrEmpty(item.IconName)) Stats.MissingIcons++;
+        }
+        Stats.Mark("icons");
+        for (var i = 0; i < _build.DatabaseItems.Length; i++)
+            ParseMainMenuFile(_build.DatabaseNames[i], Stats.Database, acceptedNames, cache, paths,
+                _build.DatabaseItems[i]);
+        Stats.Mark("dbProcess");
+        Stats.MeasureInput(_build.ModNames);
+        Stats.Mark("inputStats");
+        if (_build.ModNames != null)
+            foreach (var name in _build.ModNames)
+                ParseMainMenuFile(name, Stats.ModMenus, acceptedNames, cache, paths);
+        Stats.Mark("menuProcess");
     }
 
     /// <summary>
@@ -2384,10 +2413,8 @@ public class PropMyItem : BaseUnityPlugin
     ///     游戏自己也是这么读的（SceneEdit.ReadMenuItemDataFromNative），而且这套 API 在
     ///     2.x / 3.x 上完全一致，比手写 .menu 二进制解析可靠得多。
     /// </summary>
-    private MenuInfo CreateMenuInfoFromDataBase(string fileName)
+    private MenuInfo CreateMenuInfoFromDataBase(MenuDataBase menuDataBase, string fileName, string iconName)
     {
-        var menuDataBase = GameMain.Instance.MenuDataBase;
-
         var raw = menuDataBase.GetCategoryMpn();
         var mpn = ToMpn(raw);
         if (mpn == Mpn.null_mpn)
@@ -2396,23 +2423,10 @@ public class PropMyItem : BaseUnityPlugin
             var mpnText = menuDataBase.GetCategoryMpnText();
             if (!EnumUtil.TryParse(mpnText, true, out mpn) || mpn == Mpn.null_mpn)
             {
-                _dbSkippedNoMpn++;
-                if (_dbNoMpnSamples.Length < 300)
-                    _dbNoMpnSamples += " " + fileName + "(" + raw + "/" + mpnText + ")";
+                Stats.InvalidDatabaseMpn++;
                 return null;
             }
         }
-
-        // 图标只影响缩略图，缺了就缺了，不要因此丢掉整条（否则缓存会把「空图标」继承下去）
-        var ownIconName = menuDataBase.GetIconS();
-        var iconName = ResolveIconName(fileName, ownIconName);
-        if (string.IsNullOrEmpty(iconName))
-        {
-            _dbSkippedNoIcon++;
-            if (_dbSkippedSamples.Length < 160) _dbSkippedSamples += " " + fileName;
-        }
-
-        _dbAccepted++;
 
         var itemName = menuDataBase.GetMenuName();
         if (string.IsNullOrEmpty(itemName)) itemName = menuDataBase.GetItemName();
@@ -2430,32 +2444,6 @@ public class PropMyItem : BaseUnityPlugin
     }
 
     /// <summary>
-    ///     扫一遍 MenuDataBase，建「文件名 → 图标名」和「文件名 → 父菜单」两张表。
-    ///     没有 icon 命令的条目（COM3D2.5 的叠穿派生菜单最典型）要靠它们从父菜单借图标。
-    /// </summary>
-    private void BuildMenuIconIndex()
-    {
-        _iconNameByFile = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        _parentMenuByFile = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        _iconFromParent = 0;
-
-        var menuDataBase = GameMain.Instance.MenuDataBase;
-        for (var i = 0; i < menuDataBase.GetDataSize(); i++)
-        {
-            menuDataBase.SetIndex(i);
-            var name = menuDataBase.GetMenuFileName();
-            if (string.IsNullOrEmpty(name)) continue;
-
-            var icon = menuDataBase.GetIconS();
-            _iconNameByFile[name] = string.IsNullOrEmpty(icon) ? string.Empty : icon;
-
-            var parent = menuDataBase.GetParentMenuFileName();
-            if (!string.IsNullOrEmpty(parent) && !_parentMenuByFile.ContainsKey(name))
-                _parentMenuByFile.Add(name, parent);
-        }
-    }
-
-    /// <summary>
     ///     自己的 icon 命令没写时依次尝试：数据库里记的父菜单 → 去掉变体后缀后的基础菜单。
     ///     dress837_ama_mizugi_zurashi_i_.menu 这种文件本身就没有 icon 命令，
     ///     游戏里显示的其实是父菜单的图标，这里照做。
@@ -2463,18 +2451,17 @@ public class PropMyItem : BaseUnityPlugin
     private string ResolveIconName(string fileName, string ownIconName)
     {
         if (!string.IsNullOrEmpty(ownIconName)) return ownIconName;
-        if (_iconNameByFile == null) return string.Empty;
 
         var current = fileName;
         for (var depth = 0; depth < 4 && !string.IsNullOrEmpty(current); depth++)
         {
             string parent;
-            if (!_parentMenuByFile.TryGetValue(current, out parent)) break;
+            if (!_build.Parents.TryGetValue(current, out parent)) break;
 
             string icon;
-            if (_iconNameByFile.TryGetValue(parent, out icon) && !string.IsNullOrEmpty(icon))
+            if (_build.Icons.TryGetValue(parent, out icon) && !string.IsNullOrEmpty(icon))
             {
-                _iconFromParent++;
+                Stats.ParentIcons++;
                 return icon;
             }
 
@@ -2484,9 +2471,9 @@ public class PropMyItem : BaseUnityPlugin
         foreach (var candidate in GetBaseMenuNameCandidates(fileName))
         {
             string icon;
-            if (_iconNameByFile.TryGetValue(candidate, out icon) && !string.IsNullOrEmpty(icon))
+            if (_build.Icons.TryGetValue(candidate, out icon) && !string.IsNullOrEmpty(icon))
             {
-                _iconFromParent++;
+                Stats.ParentIcons++;
                 return icon;
             }
         }
@@ -2533,272 +2520,195 @@ public class PropMyItem : BaseUnityPlugin
         return Enum.IsDefined(typeof(MPN), value) ? (MPN)value : Mpn.null_mpn;
     }
 
-    private int CountMenu(MPN mpn)
+    private void ParseMainMenuFile(string menuFile, MenuLoadStats.Source source, HashSet<string> acceptedNames,
+        Dictionary<string, MenuInfo> cache, Dictionary<string, string> paths, MenuInfo prebuilt = null)
     {
-        return _mpnMenuListDictionary.TryGetValue(mpn, out var list) ? list.Count : 0;
-    }
-
-    /// <summary>
-    ///     排查用：列出条目最多的 MPN 桶。2.5 把服装拆成叠穿槽位后，靠这行日志能直接看出
-    ///     道具实际落在哪个 MPN 上，不用再猜。
-    /// </summary>
-    private void LogMenuDistribution()
-    {
-        var entries = new List<KeyValuePair<MPN, List<MenuInfo>>>();
-        foreach (var pair in _mpnMenuListDictionary)
-            if (pair.Value.Count > 0)
-                entries.Add(pair);
-
-        entries.Sort((a, b) => b.Value.Count.CompareTo(a.Value.Count));
-
-        var text = "[PropMyItem] top MPN buckets:";
-        for (var i = 0; i < entries.Count && i < 25; i++)
-            text += " " + entries[i].Key + "=" + entries[i].Value.Count;
-
-        Log.LogMessage(text);
-        Log.LogMessage("[PropMyItem] db accepted=" + _dbAccepted +
-                       " noMpn=" + _dbSkippedNoMpn +
-                       " noIcon(kept)=" + _dbSkippedNoIcon +
-                       " iconFromParent=" + _iconFromParent +
-                       " sample:" + _dbSkippedSamples);
-        Log.LogMessage("[PropMyItem] db noMpn samples:" + _dbNoMpnSamples);
-    }
-
-    // lmao
-    private void ParseMainMenuFile(string menuFile, List<string> list,
-        ref List<MenuInfo> variationMenuList,
-        Dictionary<string, MenuInfo> loadItems, Dictionary<string, string> dictionary,
-        Dictionary<string, string> favDic, Dictionary<string, string> colorLockDic,
-        ref List<SMenuInfo> saveItems, MenuInfo prebuilt = null)
-    {
-        var havePartsItems = GameMain.Instance.CharacterMgr.status.havePartsItems;
+        source.Raw++;
         try
         {
-            if (menuFile.IndexOf("_i_man_") != 0 && menuFile.IndexOf("mbody") != 0 &&
-                menuFile.IndexOf("mhead") != 0 && !(Path.GetExtension(menuFile) != ".menu"))
+            if (menuFile.IndexOf("_i_man_") == 0 || menuFile.IndexOf("mbody") == 0 ||
+                menuFile.IndexOf("mhead") == 0 || Path.GetExtension(menuFile) != ".menu")
             {
-                var fileName = Path.GetFileName(menuFile);
-                _menuList.Add(fileName.ToLower());
-                if (fileName.Contains("cv_pattern")) _myPatternList.Add(fileName.ToLower());
-
-                if (!list.Contains(fileName))
-                {
-                    // prebuilt 来自 MenuDataBase；没有时（mod 菜单）才自己解析文件
-                    var menuInfo = prebuilt;
-                    if (menuInfo == null && !loadItems.TryGetValue(fileName, out menuInfo))
-                        menuInfo = MenuModParser.ParseMenu(menuFile);
-
-                    if (menuInfo != null && menuInfo.MPN != Mpn.null_mpn)
-                    {
-                        menuInfo.FileName = fileName;
-                        if (havePartsItems.ContainsKey(fileName))
-                            menuInfo.IsShopTarget = true;
-                        else
-                            menuInfo.IsShopTarget = false;
-
-                        var filePath = menuFile;
-                        if (dictionary.TryGetValue(fileName, out filePath))
-                        {
-                            menuInfo.IsMod = true;
-                            menuInfo.FilePath = filePath;
-                        }
-                        else
-                        {
-                            menuInfo.IsMod = false;
-                            menuInfo.FilePath = fileName;
-                        }
-
-                        var empty = string.Empty;
-                        if (_menuMPNCategoryDic.TryGetValue(menuInfo.MPN, out empty))
-                            menuInfo.CategoryName = empty;
-
-                        list.Add(fileName);
-
-                        // 图标只影响缩略图，不再决定条目要不要入库。
-                        // 以前 IconName 为空时整条被丢掉，而缓存又会把这个「空图标」状态继承下去，
-                        // 结果就是界面永久空白，还查不出原因。
-                        var isVariation = Regex.IsMatch(menuFile, "_z\\d{1,4}") ||
-                                          menuFile.Contains("_zurashi") ||
-                                          menuFile.Contains("_mekure") ||
-                                          menuFile.Contains("_porori") ||
-                                          menuFile.Contains("_back");
-
-                        if (isVariation && !string.IsNullOrEmpty(menuInfo.IconName))
-                        {
-                            variationMenuList.Add(menuInfo);
-                        }
-                        else
-                        {
-                            if (favDic.ContainsKey(menuInfo.FileName))
-                                menuInfo.IsFavorite = true;
-
-                            if (colorLockDic.ContainsKey(menuInfo.FileName))
-                                menuInfo.IsColorLock = true;
-
-                            menuInfo.ColorNumber = 0;
-                            menuInfo.VariationMenuList.Add(menuInfo);
-                            _mpnMenuListDictionary[menuInfo.MPN].Add(menuInfo);
-                        }
-
-                        saveItems.Add(new SMenuInfo(menuInfo));
-                    }
-                }
+                source.Filtered++;
+                return;
             }
+
+            var fileName = Path.GetFileName(menuFile);
+            if (acceptedNames.Contains(fileName))
+            {
+                source.Duplicates++;
+                return;
+            }
+
+            var item = prebuilt;
+            if (item == null)
+            {
+                if (cache.TryGetValue(fileName, out item)) source.Hits++;
+                else item = source.Parse(menuFile, false);
+            }
+            if (item == null || item.MPN == Mpn.null_mpn)
+            {
+                source.Invalid++;
+                return;
+            }
+
+            item.FileName = fileName;
+            item.IsShopTarget = _build.ShopItems.Contains(fileName);
+            item.IsMod = paths.TryGetValue(fileName, out var path);
+            item.FilePath = item.IsMod ? path : fileName;
+            if (_menuMPNCategoryDic.TryGetValue(item.MPN, out var category)) item.CategoryName = category;
+
+            // A failed parse or invalid MPN must leave later entries eligible.
+            acceptedNames.Add(fileName);
+            AddMenuItem(item, fileName, !string.IsNullOrEmpty(item.IconName) && IsVariation(menuFile));
+            source.Added++;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            source.Error(menuFile, ex);
         }
     }
 
-    private void GetModFiles(ref List<MenuInfo> variationMenuList,
-        Dictionary<string, MenuInfo> loadItems,
-        Dictionary<string, string> favDic, Dictionary<string, string> colorLockDic,
-        ref List<SMenuInfo> saveItems)
+    private void GetModFiles(Dictionary<string, MenuInfo> cache, List<string> modPaths)
     {
-        var list = new List<string>();
-        var files = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.mod",
-            SearchOption.AllDirectories);
-        var dictionary = new Dictionary<string, string>();
-        foreach (var text in files)
+        var source = Stats.ModFiles;
+        foreach (var path in modPaths)
         {
-            var fileName = Path.GetFileName(text);
-            if (!dictionary.ContainsKey(fileName))
-            {
-                list.Add(text);
-                dictionary.Add(fileName, text);
-            }
-        }
-
-        foreach (var text2 in list)
             try
             {
-                if (Path.GetExtension(text2) == ".mod")
+                if (Path.GetExtension(path) != ".mod")
                 {
-                    MenuInfo menuInfo = null;
-                    var fileName2 = Path.GetFileName(text2);
-                    if (!loadItems.TryGetValue(fileName2, out menuInfo))
-                        menuInfo = MenuModParser.parseMod(text2); // 여기서 오류남
-
-                    menuInfo.FileName = fileName2;
-                    menuInfo.IsShopTarget = false;
-                    menuInfo.IsMod = true;
-                    menuInfo.IsOfficialMOD = true;
-                    menuInfo.FilePath = text2;
-                    var empty = string.Empty;
-                    if (_menuMPNCategoryDic.TryGetValue(menuInfo.MPN, out empty))
-                        menuInfo.CategoryName = empty;
-
-                    var text3 = fileName2.ToLower();
-                    if (Regex.IsMatch(text3, "_z\\d{1,4}") || text3.Contains("_porori") ||
-                        text3.Contains("_zurashi") || text3.Contains("_mekure") ||
-                        text3.Contains("_back"))
-                    {
-                        variationMenuList.Add(menuInfo);
-                    }
-                    else
-                    {
-                        if (favDic.ContainsKey(menuInfo.FileName.ToLower()))
-                            menuInfo.IsFavorite = true;
-
-                        if (colorLockDic.ContainsKey(menuInfo.FileName.ToLower()))
-                            menuInfo.IsColorLock = true;
-
-                        menuInfo.ColorNumber = 0;
-                        menuInfo.VariationMenuList.Add(menuInfo);
-                        _mpnMenuListDictionary[menuInfo.MPN].Add(menuInfo);
-                    }
-
-                    saveItems.Add(new SMenuInfo(menuInfo));
+                    source.Filtered++;
+                    continue;
                 }
+                var fileName = Path.GetFileName(path);
+                if (cache.TryGetValue(fileName, out var item)) source.Hits++;
+                else item = source.Parse(path, true);
+                if (item == null)
+                {
+                    source.Invalid++;
+                    continue;
+                }
+                item.FileName = fileName;
+                item.IsShopTarget = false;
+                item.IsMod = true;
+                item.IsOfficialMOD = true;
+                item.FilePath = path;
+                if (_menuMPNCategoryDic.TryGetValue(item.MPN, out var category)) item.CategoryName = category;
+                var key = fileName.ToLower();
+                AddMenuItem(item, key, IsVariation(key));
+                source.Added++;
             }
             catch (Exception ex)
             {
-                Log.LogMessage("" + ex.StackTrace);
+                source.Error(path, ex);
             }
+        }
     }
 
-    private void SetVariationMenu(Dictionary<string, string> favDic,
-        Dictionary<string, string> colorLockDic,
-        ref List<MenuInfo> variationMenuList)
+    private static bool IsVariation(string name)
     {
-        var list = new List<MenuInfo>();
-        var list2 = new List<MenuInfo>();
-        foreach (var menuInfo in variationMenuList)
+        return Regex.IsMatch(name, @"_z\d{1,4}") || name.Contains("_zurashi") ||
+               name.Contains("_mekure") || name.Contains("_porori") || name.Contains("_back");
+    }
+
+    private void AddMenuItem(MenuInfo item, string key, bool variation)
+    {
+        if (variation) _build.Variations.Add(item);
+        else
         {
-            var fileName = Path.GetFileName(menuInfo.FileName.ToLower());
+            item.IsFavorite = _build.Favorites.Contains(key);
+            item.IsColorLock = _build.ColorLocks.Contains(key);
+            item.ColorNumber = 0;
+            item.VariationMenuList.Add(item);
+            _build.Buckets[item.MPN].Add(item);
+        }
+        _build.Items.Add(new SMenuInfo(item));
+    }
 
-            var colorNumber = 0;
-            try
+    // Every variation key ends in .menu or .mod. A matching parent therefore
+    // shares its first dot and everything before it, even for multi-dot names.
+    private static string VariationStem(string name)
+    {
+        var dot = name.IndexOf('.');
+        return dot < 0 ? name : name.Substring(0, dot);
+    }
+
+    private void SetVariationMenu()
+    {
+        var parents = new Dictionary<MPN, Dictionary<string, List<MenuInfo>>>();
+        foreach (var bucket in _build.Buckets)
+        {
+            var byStem = new Dictionary<string, List<MenuInfo>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in bucket.Value)
             {
-                var array = Regex.Split(fileName, "_z\\d{1,4}");
-                if (array.Length > 1)
-                    int.TryParse(array[1].Remove(0, 3).Split('.', '_')[0], out colorNumber);
+                var stem = VariationStem(item.FileName);
+                if (!byStem.TryGetValue(stem, out var candidates))
+                    byStem.Add(stem, candidates = new List<MenuInfo>());
+                candidates.Add(item);
             }
-            catch (Exception e)
-            {
-                Log.LogMessage("" + fileName);
-                Log.LogMessage("" + e);
-            }
+            parents.Add(bucket.Key, byStem);
+        }
 
-            menuInfo.ColorNumber = colorNumber;
+        foreach (var item in _build.Variations)
+        {
+            if (!parents.TryGetValue(item.MPN, out var byStem)) continue;
+            var name = Path.GetFileName(item.FileName.ToLower());
+            var key = Regex.Replace(name, @"_z\d{1,4}", "");
+            key = Regex.Replace(key, @"_zurashi\d{0,4}", "");
+            key = Regex.Replace(key, @"_mekure\d{0,4}", "");
+            key = Regex.Replace(key, @"_porori\d{0,4}", "");
+            key = Regex.Replace(key, @"_back\d{0,4}", "").Replace("_i.", "_i_.");
 
-            var text = Regex.Replace(fileName, "_z\\d{1,4}", "");
-            text = Regex.Replace(text, "_zurashi\\d{0,4}", "");
-            text = Regex.Replace(text, "_mekure\\d{0,4}", "");
-            text = Regex.Replace(text, "_porori\\d{0,4}", "");
-            text = Regex.Replace(text, "_back\\d{0,4}", "");
-            text = text.Replace("_i.", "_i_.");
-            if (_mpnMenuListDictionary.TryGetValue(menuInfo.MPN, out list))
-            {
-                var flag = false;
-                foreach (var menuInfo2 in list)
-                    if (menuInfo2.FileName.IndexOf(text, StringComparison.OrdinalIgnoreCase) == 0)
+            MenuInfo parent = null;
+            if (byStem.TryGetValue(VariationStem(key), out var candidates))
+                foreach (var candidate in candidates)
+                    if (candidate.FileName.StartsWith(key, StringComparison.OrdinalIgnoreCase))
                     {
-                        flag = true;
-                        menuInfo2.VariationMenuList.Add(menuInfo);
+                        parent = candidate;
                         break;
                     }
 
-                if (!flag)
-                {
-                    if (favDic.ContainsKey(menuInfo.FileName.ToLower())) menuInfo.IsFavorite = true;
-
-                    if (colorLockDic.ContainsKey(menuInfo.FileName.ToLower()))
-                        menuInfo.IsColorLock = true;
-
-                    menuInfo.ColorNumber = 0;
-                    menuInfo.VariationMenuList.Add(menuInfo);
-                    list2.Add(menuInfo);
-                }
+            if (parent != null)
+            {
+                var parts = Regex.Split(name, @"_z\d{1,4}");
+                if (parts.Length > 1 && parts[1].Length >= 3)
+                    int.TryParse(parts[1].Substring(3).Split('.', '_')[0], out item.ColorNumber);
+                parent.VariationMenuList.Add(item);
+                continue;
             }
-        }
 
-        foreach (var menuInfo3 in list2) _mpnMenuListDictionary[menuInfo3.MPN].Add(menuInfo3);
+            // The original search excludes orphans from subsequent parent lookups.
+            item.IsFavorite = _build.Favorites.Contains(name);
+            item.IsColorLock = _build.ColorLocks.Contains(name);
+            item.ColorNumber = 0;
+            item.VariationMenuList.Add(item);
+            _build.Buckets[item.MPN].Add(item);
+        }
     }
 
-    private void setColorSet()
+    private void SetColorSet()
     {
-        foreach (var key in _mpnMenuListDictionary.Keys)
-        foreach (var menuInfo in _mpnMenuListDictionary[key])
+        var matches = new Dictionary<MPN, Dictionary<string, List<MenuInfo>>>();
+        foreach (var bucket in _build.Buckets.Values)
+        foreach (var item in bucket)
+        foreach (var variation in item.VariationMenuList)
         {
-            var list = new List<MenuInfo>();
-            list.AddRange(menuInfo.VariationMenuList);
-            foreach (var menuInfo2 in list)
-                if (!string.IsNullOrEmpty(menuInfo2.ColorSetMenuName))
-                {
-                    var list2 = new List<MenuInfo>();
-                    var list3 = new List<MenuInfo>();
-                    if (_mpnMenuListDictionary.TryGetValue(menuInfo2.ColorSetMPN, out list3))
-                    {
-                        var pattern = Regex.Replace(menuInfo2.ColorSetMenuName, ".",
-                            WildCardMatchEvaluator);
-                        foreach (var menuInfo3 in list3)
-                            if (Regex.IsMatch(menuInfo3.FileName, pattern, RegexOptions.IgnoreCase))
-                                list2.Add(menuInfo3);
-                    }
-
-                    menuInfo2.ColorSetMenuList.AddRange(list2);
-                }
+            var name = variation.ColorSetMenuName;
+            var target = variation.ColorSetMPN;
+            if (string.IsNullOrEmpty(name) || !_build.Buckets.TryGetValue(target, out var colors)) continue;
+            if (!matches.TryGetValue(target, out var patterns))
+                matches.Add(target, patterns = new Dictionary<string, List<MenuInfo>>(StringComparer.Ordinal));
+            if (!patterns.TryGetValue(name, out var result))
+            {
+                var pattern = Regex.Replace(name, ".", WildCardMatchEvaluator);
+                var regex = new Regex(pattern, RegexOptions.IgnoreCase);
+                result = new List<MenuInfo>();
+                foreach (var color in colors)
+                    if (regex.IsMatch(color.FileName)) result.Add(color);
+                patterns.Add(name, result);
+            }
+            variation.ColorSetMenuList.AddRange(result);
         }
     }
 
