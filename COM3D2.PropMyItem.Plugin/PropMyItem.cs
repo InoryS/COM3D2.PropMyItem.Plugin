@@ -2188,8 +2188,6 @@ public class PropMyItem : BaseUnityPlugin
         }
     }
 
-    private const int MenuCacheVersion = 2;
-
     private sealed class MenuBuild
     {
         internal readonly MenuLoadStats Stats = new();
@@ -2307,9 +2305,15 @@ public class PropMyItem : BaseUnityPlugin
             var config = PluginConfig.Instance;
             Stats.Mark("config");
             var cache = new Dictionary<string, MenuInfo>();
-            if (!Stats.Forced && config.MenuCacheVersion == MenuCacheVersion)
-                foreach (var item in config.MenuItems)
+            var cacheSource = Stats.Forced ? "forced" : "miss";
+            List<SMenuInfo> cachedItems = null;
+            if (!Stats.Forced && config.TryLoadMenuCache(out cachedItems, out cacheSource))
+            {
+                Stats.CacheSource = cacheSource;
+                foreach (var item in cachedItems)
                     if (!cache.ContainsKey(item.FileName)) cache.Add(item.FileName, new MenuInfo(item));
+            }
+            else Stats.CacheSource = cacheSource;
             Stats.CacheEntries = cache.Count;
             Stats.Mark("cacheMap");
 
@@ -2323,9 +2327,11 @@ public class PropMyItem : BaseUnityPlugin
             Stats.Mark("sort");
             SetColorSet();
             Stats.Mark("color");
-            config.MenuItems = _build.Items;
-            config.MenuCacheVersion = MenuCacheVersion;
-            config.Save();
+            if (MenuCache.TrySave(_build.Items))
+            {
+                config.ClearMenuCacheMigration();
+                config.Save();
+            }
             Stats.Mark("save");
         }
         finally

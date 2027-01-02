@@ -27,4 +27,22 @@ internal static class ConfigPath
 
         return Path.Combine(dir, fileName);
     }
+
+    public static string ResolveCache(string fileName)
+    {
+        var dir = Paths.CachePath;
+        if (string.IsNullOrEmpty(dir))
+            dir = Path.Combine(Path.Combine(Directory.GetCurrentDirectory(), "BepInEx"), "cache");
+
+        try
+        {
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        }
+        catch
+        {
+            // Leave path access errors to the cache reader or writer.
+        }
+
+        return Path.Combine(dir, fileName);
+    }
 }
