@@ -2,6 +2,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -420,7 +421,13 @@ public class PropMyItem : BaseUnityPlugin
         var current = Event.current;
 
         if (current.rawType == EventType.MouseDown && current.button == 0)
+        {
             EndWindowDrag();
+            // 按下和移动都在进入缩放后的 GUI.Window 之前取坐标，窗口内只判断标题栏命中。
+            _dragStartMousePosition = current.mousePosition;
+            _dragScale = scale;
+            return;
+        }
 
         if (!_isDraggingWindow) return;
 
@@ -439,7 +446,7 @@ public class PropMyItem : BaseUnityPlugin
 
         if (current.type != EventType.MouseDrag || current.button != 0) return;
 
-        var offset = GUIUtility.GUIToScreenPoint(current.mousePosition) - _dragStartMousePosition;
+        var offset = current.mousePosition - _dragStartMousePosition;
         current.Use();
 
         if (!_isDragStarted)
@@ -456,13 +463,13 @@ public class PropMyItem : BaseUnityPlugin
         var controlId = GUIUtility.GetControlID(PluginInfo.WindowID, FocusType.Passive);
         var current = Event.current;
         if (!_isVisible || current.type != EventType.MouseDown || current.button != 0) return;
-        if (!new Rect(0f, 0f, _windowRect.width, _windowRect.height).Contains(current.mousePosition)) return;
+        var dragArea = new Rect(80f, 0f, Mathf.Max(0f, _windowRect.width - 80f),
+            GuiStyles.ControlHeight);
+        if (!dragArea.Contains(current.mousePosition)) return;
 
         _isDraggingWindow = true;
         _isDragStarted = false;
         _windowDragControlId = controlId;
-        _dragScale = UserConfig.ClampUiScale(UserConfig.Instance.UiScale);
-        _dragStartMousePosition = GUIUtility.GUIToScreenPoint(current.mousePosition);
         _dragStartWindowPosition = _windowRect.position;
         GUIUtility.hotControl = controlId;
         current.Use();
@@ -2349,29 +2356,79 @@ public class PropMyItem : BaseUnityPlugin
     private Dictionary<string, string> ScanMenuPaths(out List<string> modPaths)
     {
         Stats.Root = Directory.GetCurrentDirectory();
-        var modRoot = Path.Combine(Stats.Root, "Mod") + Path.DirectorySeparatorChar;
+        var modRoot = Path.GetFullPath(Path.Combine(Stats.Root, "Mod"));
+        var modPrefix = modRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                        Path.DirectorySeparatorChar;
         var menuPaths = new Dictionary<string, string>();
         var modNames = new HashSet<string>(StringComparer.Ordinal);
         modPaths = new List<string>();
         var menus = Stats.ModMenus;
         var mods = Stats.ModFiles;
-        var files = Directory.GetFiles(Stats.Root, "*", SearchOption.AllDirectories);
+        var files = GetMaidLoaderPaths(modRoot, out var quickModRoot);
+        if (files == null)
+        {
+            Stats.PathSource = "disk";
+            files = Directory.Exists(modRoot) ? Directory.GetFiles(modRoot, "*", SearchOption.AllDirectories) : new string[0];
+        }
+        else Stats.PathSource = "MaidLoader";
+
+        string[] quickModFiles = null;
+        if (!string.IsNullOrEmpty(quickModRoot) && Directory.Exists(quickModRoot) &&
+            !string.Equals(Path.GetFullPath(quickModRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                modRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase) &&
+            !Path.GetFullPath(quickModRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            quickModFiles = Directory.GetFiles(quickModRoot, "*", SearchOption.AllDirectories);
+            Stats.PathSource += "+QuickMod";
+        }
         Stats.Mark("scan");
+        if (quickModFiles != null)
+            foreach (var path in quickModFiles)
+            {
+                if (path.EndsWith(".menu", StringComparison.OrdinalIgnoreCase))
+                {
+                    var filePath = path.IndexOf(Path.AltDirectorySeparatorChar) >= 0
+                        ? path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+                        : path;
+                    menus.Paths++;
+                    if (!filePath.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase))
+                        menus.OutsideMod++;
+                    var key = Path.GetFileName(filePath).ToLower();
+                    if (!menuPaths.ContainsKey(key)) menuPaths.Add(key, filePath);
+                }
+                else if (path.EndsWith(".mod", StringComparison.OrdinalIgnoreCase))
+                {
+                    var filePath = path.IndexOf(Path.AltDirectorySeparatorChar) >= 0
+                        ? path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+                        : path;
+                    mods.Paths++;
+                    if (!filePath.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase)) mods.OutsideMod++;
+                    if (modNames.Add(Path.GetFileName(filePath))) modPaths.Add(filePath);
+                }
+            }
+
         foreach (var path in files)
         {
             if (path.EndsWith(".menu", StringComparison.OrdinalIgnoreCase))
             {
+                var filePath = path.IndexOf(Path.AltDirectorySeparatorChar) >= 0
+                    ? path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+                    : path;
                 menus.Paths++;
-                if (!path.StartsWith(modRoot, StringComparison.OrdinalIgnoreCase)) menus.OutsideMod++;
+                if (!filePath.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase)) menus.OutsideMod++;
                 // Keep the original lower-case path key and exact lookup of the supplied name.
-                var key = Path.GetFileName(path).ToLower();
-                if (!menuPaths.ContainsKey(key)) menuPaths.Add(key, path);
+                var key = Path.GetFileName(filePath).ToLower();
+                if (!menuPaths.ContainsKey(key)) menuPaths.Add(key, filePath);
             }
             else if (path.EndsWith(".mod", StringComparison.OrdinalIgnoreCase))
             {
+                var filePath = path.IndexOf(Path.AltDirectorySeparatorChar) >= 0
+                    ? path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+                    : path;
                 mods.Paths++;
-                if (!path.StartsWith(modRoot, StringComparison.OrdinalIgnoreCase)) mods.OutsideMod++;
-                if (modNames.Add(Path.GetFileName(path))) modPaths.Add(path);
+                if (!filePath.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase)) mods.OutsideMod++;
+                if (modNames.Add(Path.GetFileName(filePath))) modPaths.Add(filePath);
             }
         }
         menus.UniquePaths = menuPaths.Count;
@@ -2380,6 +2437,35 @@ public class PropMyItem : BaseUnityPlugin
         mods.Duplicates = mods.Raw - mods.UniquePaths;
         Stats.Mark("paths");
         return menuPaths;
+    }
+
+    private static string[] GetMaidLoaderPaths(string modRoot, out string quickModRoot)
+    {
+        quickModRoot = null;
+        try
+        {
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("COM3D2.MaidLoader", out var plugin) ||
+                plugin.Instance == null) return null;
+
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            var loaderType = plugin.Instance.GetType();
+            var configuredRoot = loaderType.GetProperty("ModPath", flags)?.GetValue(null, null) as string;
+            if (string.IsNullOrEmpty(configuredRoot) ||
+                !string.Equals(Path.GetFullPath(configuredRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    modRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var priorityType = loaderType.Assembly.GetType("COM3D2.MaidLoader.ModPriority");
+            var paths = priorityType?.GetField("modCache", flags)?.GetValue(null) as string[];
+            var quickMod = loaderType.GetField("quickMod", flags)?.GetValue(null);
+            if (quickMod != null)
+                quickModRoot = quickMod.GetType().GetField("quickModFolderPath", flags)?.GetValue(null) as string;
+            return paths;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     private void GetMainMenuFiles(Dictionary<string, MenuInfo> cache, Dictionary<string, string> paths)

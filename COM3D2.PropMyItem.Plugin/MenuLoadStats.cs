@@ -22,6 +22,7 @@ internal sealed class MenuLoadStats
     internal int ParentIcons;
     internal int CacheEntries;
     internal string Root;
+    internal string PathSource;
     internal string Input;
     private readonly StringBuilder _stages = new();
     private long _stageStart;
@@ -67,7 +68,7 @@ internal sealed class MenuLoadStats
         var end = Finished == 0 ? published : Finished;
         var queued = Queued == 0 ? end : Queued;
         var started = Started == 0 ? end : Started;
-        return $"[PropMyItem] LoadMenuFiles success={success} forced={Forced} root={Root} cache={CacheEntries}" +
+        return $"[PropMyItem] LoadMenuFiles success={success} forced={Forced} root={Root} paths={PathSource} cache={CacheEntries}" +
                $" ms waitDB={Ms(DatabaseWait)} snapshot={Ms(queued - _created)} queue={Ms(started - queued)} worker={Ms(end - started)}" +
                $" mainDelay={Ms(published - end)} sinceStart={Ms(published - start)}" +
                $" xmlRead={PluginConfig.ReadTime} xmlThread={PluginConfig.ReadThread} dbRead={Ms(DatabaseRead)}" +
